@@ -353,7 +353,7 @@ class BeyTransportClient:
             sample_rate: Sample rate of `audio` in Hz.
             done: Whether this message ends the reply.
         """
-        transport_frame = OutputTransportMessageUrgentFrame(
+        transport_frame = OutputTransportMessageFrame(
             message={
                 "type": "bey.audio",
                 "reply_id": reply_id,
@@ -549,9 +549,8 @@ class BeyOutputTransport(BaseOutputTransport):
     """Output transport for sending audio and events to Bey conversations.
 
     Sends the bot's speech to the Beyond Presence avatar as `bey.audio` app messages, as
-    fast as the TTS makes it, so the avatar starts each reply sooner. This transport resamples audio to 24kHz and chunks it to align with the 25fps
-    video frame rate of Beyond Presence, which also keeps each message under Daily's size
-    limit for app messages.
+    fast as the TTS makes it, so the avatar starts each reply sooner. Each message holds
+    40ms of 24kHz audio, which keeps it under Daily's 4KB limit for an app message.
     """
 
     def __init__(
@@ -580,7 +579,7 @@ class BeyOutputTransport(BaseOutputTransport):
 
         # Audio processing for Bey
         self._resampler = create_stream_resampler()
-        self._out_sample_rate = 24000  # Bey requires 24kHz
+        self._out_sample_rate = 24000
         self._audio_buffer = bytearray()
         # The reply being sent, from its first chunk until the bot stops speaking
         self._reply_id: Optional[str] = None
@@ -647,7 +646,7 @@ class BeyOutputTransport(BaseOutputTransport):
         await self._client.send_message(frame)
 
     async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
-        """End the reply once the bot stops speaking.
+        """Push the frame, and end the reply when the bot stops speaking.
 
         Args:
             frame: The frame to push.
@@ -658,7 +657,7 @@ class BeyOutputTransport(BaseOutputTransport):
         await super().push_frame(frame, direction)
 
     async def _end_reply(self):
-        """Send the reply's last partial chunk, then the message that ends it."""
+        """Send the rest of the reply's audio in the message that ends the reply."""
         if self._reply_id is None:
             return
         await self._client.send_audio_message(
@@ -679,16 +678,13 @@ class BeyOutputTransport(BaseOutputTransport):
             await self._handle_interruptions()
 
     async def _handle_interruptions(self):
-        """Handle interruption events by dropping the reply and sending interrupt message."""
+        """Drop the audio not sent yet, and send the interrupt message."""
         self._audio_buffer.clear()
         self._reply_id = None
         await self._client.send_interrupt_message()
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Send an audio frame to the Bey avatar.
-
-        Resamples audio to 24kHz and chunks it to align with 25fps video frame rate
-        before sending each chunk as a `bey.audio` app message.
 
         Args:
             frame: The audio frame to write.
@@ -699,7 +695,6 @@ class BeyOutputTransport(BaseOutputTransport):
         in_sample_rate = frame.sample_rate
         chunk_size = int((self._out_sample_rate * 2) / FRAME_RATE)
 
-        # Resample to 24kHz as required by Bey
         resampled = await self._resampler.resample(
             frame.audio, in_sample_rate, self._out_sample_rate
         )
@@ -708,7 +703,6 @@ class BeyOutputTransport(BaseOutputTransport):
         if self._reply_id is None:
             self._reply_id = str(frame.id)
 
-        # Chunk audio to align with 25fps video frame rate
         while len(self._audio_buffer) >= chunk_size:
             chunk = bytes(self._audio_buffer[:chunk_size])
             del self._audio_buffer[:chunk_size]
