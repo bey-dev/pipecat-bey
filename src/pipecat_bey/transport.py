@@ -10,6 +10,7 @@ Generate real-time video avatars for your Pipecat AI agents with Beyond Presence
 """
 
 import asyncio
+import base64
 from functools import partial
 from typing import Any, Awaitable, Callable, Mapping, Optional, Tuple
 
@@ -18,6 +19,7 @@ from daily.daily import AudioData
 from loguru import logger
 from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import (
+    BotStoppedSpeakingFrame,
     CancelFrame,
     EndFrame,
     Frame,
@@ -86,6 +88,7 @@ class BeyApi:
             "transport_type": "pipecat",
             "pipecat_url": room_url,
             "pipecat_token": token,
+            "audio_transport": "app_messages",
         }
         async with self._session.post(url, headers=self._headers, json=payload) as r:
             if not r.ok:
@@ -339,6 +342,28 @@ class BeyTransportClient:
         transport_frame = OutputTransportMessageFrame(message="interrupt")
         await self.send_message(transport_frame)
 
+    async def send_audio_message(
+        self, reply_id: str, audio: bytes, sample_rate: int, done: bool
+    ) -> None:
+        """Send a chunk of the bot's reply to the avatar as a `bey.audio` app message.
+
+        Args:
+            reply_id: Identifier shared by every chunk of one reply.
+            audio: 16-bit mono PCM, empty on the message that only ends the reply.
+            sample_rate: Sample rate of `audio` in Hz.
+            done: Whether this message ends the reply.
+        """
+        transport_frame = OutputTransportMessageUrgentFrame(
+            message={
+                "type": "bey.audio",
+                "reply_id": reply_id,
+                "audio": base64.b64encode(audio).decode(),
+                "sample_rate": sample_rate,
+                "done": done,
+            }
+        )
+        await self.send_message(transport_frame)
+
     async def update_subscriptions(self, participant_settings=None, profile_settings=None):
         """Update subscription settings for participants.
 
@@ -352,19 +377,6 @@ class BeyTransportClient:
         await self._client.update_subscriptions(
             participant_settings=participant_settings, profile_settings=profile_settings
         )
-
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
-        """Write an audio frame to the transport.
-
-        Args:
-            frame: The audio frame to write.
-
-        Returns:
-            True if the audio frame was written successfully, False otherwise.
-        """
-        if not self._client:
-            return False
-        return await self._client.write_audio_frame(frame)
 
     async def register_audio_destination(self, destination: str):
         """Register an audio destination for output.
@@ -536,10 +548,10 @@ class BeyInputTransport(BaseInputTransport):
 class BeyOutputTransport(BaseOutputTransport):
     """Output transport for sending audio and events to Bey conversations.
 
-    Handles outgoing audio streams to participants and manages the custom
-    audio track expected by the Beyond Presence platform. This transport
-    resamples audio to 24kHz and chunks it to align with the 25fps video
-    frame rate required by Beyond Presence.
+    Sends the bot's speech to the Beyond Presence avatar as `bey.audio` app messages, as
+    fast as the TTS makes it, so the avatar starts each reply sooner. This transport resamples audio to 24kHz and chunks it to align with the 25fps
+    video frame rate of Beyond Presence, which also keeps each message under Daily's size
+    limit for app messages.
     """
 
     def __init__(
@@ -565,13 +577,13 @@ class BeyOutputTransport(BaseOutputTransport):
 
         # Whether we have seen a StartFrame already.
         self._initialized = False
-        # This is the custom track destination expected by Bey
-        self._transport_destination: str = "bey-custom-track"
 
         # Audio processing for Bey
         self._resampler = create_stream_resampler()
         self._out_sample_rate = 24000  # Bey requires 24kHz
         self._audio_buffer = bytearray()
+        # The reply being sent, from its first chunk until the bot stops speaking
+        self._reply_id: Optional[str] = None
 
     async def setup(self, setup: FrameProcessorSetup):
         """Setup the output transport.
@@ -603,10 +615,6 @@ class BeyOutputTransport(BaseOutputTransport):
         self._initialized = True
 
         await self._client.start(frame)
-
-        if self._transport_destination:
-            await self._client.register_audio_destination(self._transport_destination)
-
         await self.set_transport_ready(frame)
 
     async def stop(self, frame: EndFrame):
@@ -638,6 +646,27 @@ class BeyOutputTransport(BaseOutputTransport):
         logger.info(f"BeyOutputTransport sending message {frame}")
         await self._client.send_message(frame)
 
+    async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
+        """End the reply once the bot stops speaking.
+
+        Args:
+            frame: The frame to push.
+            direction: The direction of frame flow in the pipeline.
+        """
+        if direction == FrameDirection.DOWNSTREAM and isinstance(frame, BotStoppedSpeakingFrame):
+            await self._end_reply()
+        await super().push_frame(frame, direction)
+
+    async def _end_reply(self):
+        """Send the reply's last partial chunk, then the message that ends it."""
+        if self._reply_id is None:
+            return
+        await self._client.send_audio_message(
+            self._reply_id, bytes(self._audio_buffer), self._out_sample_rate, done=True
+        )
+        self._audio_buffer.clear()
+        self._reply_id = None
+
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process frames and handle interruptions.
 
@@ -650,14 +679,16 @@ class BeyOutputTransport(BaseOutputTransport):
             await self._handle_interruptions()
 
     async def _handle_interruptions(self):
-        """Handle interruption events by sending interrupt message."""
+        """Handle interruption events by dropping the reply and sending interrupt message."""
+        self._audio_buffer.clear()
+        self._reply_id = None
         await self._client.send_interrupt_message()
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
-        """Write an audio frame to the Bey transport.
+        """Send an audio frame to the Bey avatar.
 
         Resamples audio to 24kHz and chunks it to align with 25fps video frame rate
-        before sending to the custom Bey audio track.
+        before sending each chunk as a `bey.audio` app message.
 
         Args:
             frame: The audio frame to write.
@@ -674,23 +705,18 @@ class BeyOutputTransport(BaseOutputTransport):
         )
         self._audio_buffer.extend(resampled)
 
+        if self._reply_id is None:
+            self._reply_id = str(frame.id)
+
         # Chunk audio to align with 25fps video frame rate
-        success = True
         while len(self._audio_buffer) >= chunk_size:
-            chunk = OutputAudioRawFrame(
-                bytes(self._audio_buffer[:chunk_size]),
-                sample_rate=self._out_sample_rate,
-                num_channels=frame.num_channels,
+            chunk = bytes(self._audio_buffer[:chunk_size])
+            del self._audio_buffer[:chunk_size]
+            await self._client.send_audio_message(
+                self._reply_id, chunk, self._out_sample_rate, done=False
             )
 
-            # This is the custom track destination expected by Bey
-            chunk.transport_destination = self._transport_destination
-
-            self._audio_buffer = self._audio_buffer[chunk_size:]
-            result = await self._client.write_audio_frame(chunk)
-            success = success and result
-
-        return success
+        return True
 
     async def register_audio_destination(self, destination: str):
         """Register an audio destination.
