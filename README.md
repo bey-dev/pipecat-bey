@@ -73,7 +73,7 @@ The bot will create a Daily room with a video avatar that responds to your voice
 
 ## Compatibility
 
-**Tested with Pipecat v0.0.89**
+**Tested with Pipecat v0.0.97**
 
 - Python 3.10+
 - Daily transport (generic WebRTC support coming soon)
